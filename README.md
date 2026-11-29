@@ -4,7 +4,7 @@
 Внутри имеется встроенный **tg-ws-proxy** и **zapret-discord-youtube** от **Flowseal**, автообновления, постоянная поддержка и быстрая находка неисправностей.
 
 # Установка
-- Скачайте инсталлятор с [**официального сайта**](https://zapret-launcher.ru/#download)
+- Скачайте инсталлятор с [**официального сайта**](https://zapret-launcher.ru/#download) или [страницы GitHub (zapret-launcher-installer-win10.exe)](https://github.com/avaxngard/zapret-launcher/tree/main/updater)
 - Установите лаунчер и его компоненты
 - Запустите и пользуйтесь
 
