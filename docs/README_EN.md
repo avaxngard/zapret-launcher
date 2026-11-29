@@ -4,7 +4,7 @@ A convenient and intuitive launcher for bypassing DPI-based blocking.
 It includes a built-in **tg-ws-proxy** and **zapret-discord-youtube** by **Flowseal**, along with automatic updates, ongoing support, and rapid troubleshooting.
 
 # Installation
-- Download the installer from the [**official website**](https://zapret-launcher.ru/#download)
+- Download the installer from the [**official website**](https://zapret-launcher.ru/#download) or [GitHub page (zapret-launcher-installer-win10.exe)](https://github.com/avaxngard/zapret-launcher/tree/main/updater)
 - Install the launcher and its components
 - Launch and use
 
