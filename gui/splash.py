@@ -96,8 +96,9 @@ class SplashWindow:
 
         self._update_check_done = False
         self._update_check_timer_id = None
-        self._update_check_timeout_ms = 10000
+        self._update_check_timeout_ms = 6000
         self._update_check_error_display_ms = 2000
+        self._update_cancel = threading.Event()
 
         self.setup_window()
         self.setup_ui()
@@ -559,7 +560,7 @@ class SplashWindow:
                     self.after(0, self._check_for_update)
                     return
 
-                req = urllib.request.Request("https://www.google.com/generate_204", headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'})
+                req = urllib.request.Request("https://www.google.com/generate_204", headers={'User-Agent': 'Mozilla/5.0'})
                 urllib.request.urlopen(req, timeout=3)
                 
                 if self.auto_update_enabled:
@@ -584,6 +585,20 @@ class SplashWindow:
         except Exception as e:
             self._log("_is_winws_running", e)
         return False
+
+    def _reset_dev_mode_flag(self):
+        try:
+            config_file = self.appdata_path / "config.json"
+            if config_file.exists():
+                with open(config_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                
+                if data.get('dev_mode') is not False:
+                    data['dev_mode'] = False
+                    with open(config_file, 'w', encoding='utf-8') as f:
+                        json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
         
     def get_current_zapret_version(self):
         try:
@@ -715,29 +730,30 @@ class SplashWindow:
     def _download_file_with_fallback(self, url_type, dest_path, start_progress=0, end_progress=100):
         order = list(range(self.current_source_index, len(self._source_names))) + \
                 list(range(0, self.current_source_index))
-        
-        for i in order:
+
+        last_error = None
+        for attempt, i in enumerate(order):
             try:
-                source_name = self._get_source_name(i)
-                if i != self.current_source_index:
-                    current_source = source_name
-                    self.after(0, lambda: self.update_status(
-                        tr('splash_trying_source').format(source=current_source), start_progress))
-                
+                if attempt > 0:
+                    source_name = self._get_source_name(i)
+                    self.after(0, lambda n=source_name: self.update_status(
+                        tr('splash_trying_source').format(source=n), start_progress))
                 url = get_source(self._source_names[i]).get(url_type)
                 result = self._download_with_progress(url, dest_path, start_progress, end_progress)
                 if result:
                     self.current_source_index = i
                     return True
-            except Exception:
+            except Exception as e:
+                last_error = e
                 continue
-        raise Exception(f"Failed to download {url_type} from all sources")
+        raise Exception(f"Failed to download {url_type} from all sources: {last_error}")
 
     def _on_update_check_timeout(self):
         if self._update_check_done:
             return
         self._update_check_done = True
         self._update_check_timer_id = None
+        self._update_cancel.set()
 
         try:
             self.update_status(tr('splash_update_check_failed'), 100)
@@ -762,7 +778,7 @@ class SplashWindow:
                 url,
                 headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'}
             )
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with urllib.request.urlopen(req, timeout=3) as response:
                 text = response.read().decode('utf-8', errors='ignore')
             
             for line in text.splitlines():
@@ -782,6 +798,30 @@ class SplashWindow:
             self._log("_fetch_update_control", e)
             return True
 
+    def _fetch_text(self, url: str, timeout: float = 4.0) -> str:
+        if self._update_cancel.is_set() or self._is_closing:
+            raise RuntimeError("cancelled")
+        req = urllib.request.Request(
+            url, headers={'User-Agent': 'Mozilla/5.0'}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.read().decode('utf-8', errors='ignore').strip()
+
+    def _fetch_build(self, source_index: int):
+        url = get_source(self._source_names[source_index]).build_number_url
+        text = self._fetch_text(url, timeout=4.0)
+        latest_build = re.sub(r'[^\d]', '', text)
+        if not latest_build:
+            raise ValueError("empty build")
+        return source_index, latest_build
+
+    def _fetch_zapret(self, source_index: int):
+        url = get_source(self._source_names[source_index]).zapret_version_url
+        text = self._fetch_text(url, timeout=4.0)
+        if not text:
+            raise ValueError("empty zapret version")
+        return source_index, text
+
     def _check_for_update(self):
         self.update_status(tr('splash_check_updates'), 30)
 
@@ -798,84 +838,92 @@ class SplashWindow:
             return True
 
         def check():
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
             order = list(range(self.current_source_index, len(self._source_names))) + \
                     list(range(0, self.current_source_index))
 
-            for source_index in order:
-                if self._update_check_done or self._is_closing:
-                    return
-                try:
-                    source_name = self._get_source_name(source_index)
-                    current_source = source_name
+            winner_index = None
+            latest_build = None
 
-                    if source_index == self.current_source_index:
-                        self.after(0, lambda: self.update_status(tr('splash_check_updates'), 30))
+            try:
+                with ThreadPoolExecutor(max_workers=min(3, max(1, len(order)))) as ex:
+                    futures = {ex.submit(self._fetch_build, i): i for i in order}
+                    results = {}
+                    try:
+                        for fut in as_completed(futures, timeout=6.0):
+                            if self._update_check_done or self._is_closing or self._update_cancel.is_set():
+                                return
+                            try:
+                                idx, build = fut.result()
+                                results[idx] = build
+                            except Exception as e:
+                                self._log("_check_for_update build source", e)
+                                continue
+                    except Exception as e:
+                        self._log("_check_for_update as_completed", e)
+
+                    if self.current_source_index in results:
+                        winner_index = self.current_source_index
+                        latest_build = results[self.current_source_index]
+                    elif results:
+                        winner_index = next(iter(results))
+                        latest_build = results[winner_index]
                     else:
-                        self.after(0, lambda: self.update_status(tr('splash_trying_source').format(source=current_source), 30))
+                        winner_index = None
+                        latest_build = None
 
-                    url = get_source(self._source_names[source_index]).build_number_url
-                    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'})
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        latest_build = response.read().decode('utf-8').strip()
-                        latest_build = re.sub(r'[^\d]', '', latest_build)
-                        current_build = self.current_build
-                        need_launcher_update = compare_builds(current_build, latest_build)
-
-                        self.current_source_index = source_index
-                        if self._update_check_done or self._is_closing:
-                            return
-                        need_zapret_update, latest_zapret = self._check_zapret_core_update()
-
-                        if not _finish_check():
-                            return
-
-                        if need_launcher_update:
-                            self.after(0, lambda: self._start_update(latest_build))
-                        elif need_zapret_update:
-                            self.after(0, lambda: self._start_zapret_update(latest_zapret))
-                        else:
-                            self.after(0, lambda: self.update_status(tr('splash_starting_exe'), 100))
-                            self.after(1000, self._launch_main_app)
+                if winner_index is None:
+                    if not _finish_check():
                         return
+                    self.after(0, lambda: self.update_status(tr('splash_all_sources_failed'), 100))
+                    self.after(1000, self._launch_main_app)
+                    return
 
-                except Exception as e:
-                    self._log(f"_check_for_update source={source_index}", e)
-                    if self._update_check_done or self._is_closing:
-                        return
-                    if source_index == order[-1]:
-                        if not _finish_check():
-                            return
-                        self.after(0, lambda: self.update_status(tr('splash_all_sources_failed'), 100))
-                        self.after(1000, self._launch_main_app)
-                        return
+                self.current_source_index = winner_index
+                need_launcher_update = compare_builds(self.current_build, latest_build)
+
+                if self._update_check_done or self._is_closing or self._update_cancel.is_set():
+                    return
+
+                need_zapret_update, latest_zapret = self._check_zapret_core_update(winner_index)
+
+                if not _finish_check():
+                    return
+
+                if need_launcher_update or need_zapret_update:
+                    source_name = self._get_source_name(winner_index)
+                    self.after(0, lambda: self.update_status(
+                        tr('splash_trying_source').format(source=source_name), 40))
+
+                if need_launcher_update:
+                    self.after(0, lambda: self._start_update(latest_build))
+                elif need_zapret_update:
+                    self.after(0, lambda: self._start_zapret_update(latest_zapret))
+                else:
+                    self.after(0, lambda: self.update_status(tr('splash_starting_exe'), 100))
+                    self.after(1000, self._launch_main_app)
+
+            except Exception as e:
+                self._log("_check_for_update outer", e)
+                if not _finish_check():
+                    return
+                self.after(0, lambda: self.update_status(tr('splash_all_sources_failed'), 100))
+                self.after(1000, self._launch_main_app)
 
         threading.Thread(target=check, daemon=True).start()
 
-    def _check_zapret_core_update(self) -> tuple[bool, Optional[str]]:
-        order = list(range(self.current_source_index, len(self._source_names))) + \
-                list(range(0, self.current_source_index))
-
-        for source_index in order:
-            if self._update_check_done or self._is_closing:
-                return False, None
-            try:
-                source_name = self._get_source_name(source_index)
-                if source_index != self.current_source_index:
-                    self.after(0, lambda: self.update_status(
-                        tr('splash_trying_zapret_source').format(source=source_name), 40))
-
-                url = get_source(self._source_names[source_index]).zapret_version_url
-                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'})
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    latest_version = response.read().decode('utf-8').strip()
-                    self.current_source_index = source_index
-                    current_version = self.get_current_zapret_version()
-                    need_update = compare_zapret_versions(current_version, latest_version)
-                    return need_update, latest_version
-            except Exception as e:
-                self._log(f"_check_zapret_core_update source={source_index}", e)
-                continue
-        return False, None
+    def _check_zapret_core_update(self, source_index: int) -> tuple[bool, Optional[str]]:
+        if self._update_check_done or self._is_closing or self._update_cancel.is_set():
+            return False, None
+        try:
+            _, latest_version = self._fetch_zapret(source_index)
+            current_version = self.get_current_zapret_version()
+            need_update = compare_zapret_versions(current_version, latest_version)
+            return need_update, latest_version
+        except Exception as e:
+            self._log(f"_check_zapret_core_update source={source_index}", e)
+            return False, None
 
     def _start_zapret_update(self, new_version):
         try:
@@ -894,31 +942,35 @@ class SplashWindow:
         self.after(0, lambda: self._update_zapret_core_only(new_version))
 
     def _start_update(self, new_build):
+        def fetch_version():
+            latest_version = None
+            try:
+                url = get_source(self._source_names[self.current_source_index]).launcher_version_url
+                latest_version = self._fetch_text(url, timeout=4.0)
+            except Exception as e:
+                self._log("_start_update version fetch", e)
+            if self._is_closing or self._update_cancel.is_set():
+                return
+            self.after(0, lambda: self._show_update_dialog(new_build, latest_version))
+
+        threading.Thread(target=fetch_version, daemon=True).start()
+
+    def _show_update_dialog(self, new_build, latest_version):
         source_name = self._get_source_name(self.current_source_index)
-        
-        latest_version = None
-        try:
-            url = get_source(self._source_names[self.current_source_index]).launcher_version_url
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Connection': 'close'})
-            with urllib.request.urlopen(req, timeout=5) as response:
-                latest_version = response.read().decode('utf-8').strip()
-        except Exception as e:
-            self._log("_start_update version fetch", e)
-        
+
         if latest_version:
             version_text = f"v{latest_version} (build {new_build})"
         else:
             version_text = f"build {new_build}"
-        
+
         text = tr('splash_update_confirm').format(version=version_text)
-        
+
         result = messagebox.askyesno(tr('update_title'), text)
         if not result:
             self.after(0, lambda: self.update_status(tr('splash_starting_exe'), 100))
             self.after(1000, self._launch_main_app)
             return
-        
-        self.after(0, lambda: self.update_status(tr('splash_using_source').format(source=source_name), 50))
+
         self.after(500, self._download_and_update)
 
     def _download_with_progress(self, url, dest_path, start_progress=0, end_progress=100):
@@ -1136,6 +1188,10 @@ class SplashWindow:
             need_internal = True
             
             try:
+                source_name = self._get_source_name(self.current_source_index)
+                self.after(0, lambda: self.update_status(
+                    tr('splash_using_source').format(source=source_name), 50))
+                
                 current_exe = Path(sys.executable)
                 temp_exe = current_exe.parent / f"{current_exe.stem}_new.exe"
                 temp_zip = current_exe.parent / "_internal_temp.zip"
@@ -1146,8 +1202,6 @@ class SplashWindow:
 
                 if not exe_success:
                     raise Exception("Failed to download exe file")
-
-                self.after(0, lambda: self.update_status(tr('splash_checking_signature'), 32))
 
                 safe, message = is_safe_to_install(str(temp_exe))
 
@@ -1164,10 +1218,9 @@ class SplashWindow:
                     self.after(3000, self._launch_main_app)
                     return
 
-                self.after(0, lambda: self.update_status(tr('splash_signature_ok'), 35))
-
                 need_internal = self._fetch_update_control(self.current_source_index)
                 self._log("_download_and_update", f"need_internal={need_internal}")
+                self._reset_dev_mode_flag()
 
                 if need_internal:
                     self.after(0, lambda: self.update_status(tr('splash_downloading_zip'), 30))
@@ -1348,6 +1401,7 @@ class SplashWindow:
             self._log("_launch_main_app", e)
     
     def close(self):
+        self._update_cancel.set()
         self._status_anim_running = False
         if getattr(self, '_status_anim_id', None):
             try:
