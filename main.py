@@ -115,8 +115,7 @@ def _get_launch_block_message(reason: str) -> tuple[str, str]:
 
     if lang == 'ru':
         text = (
-            "Эта сборка Zapret Launcher не является официальной\n"
-            f"Причина: {reason}\n\n"
+            "Эта сборка Zapret Launcher не является официальной\n\n"
             "Скачайте официальную версию с сайта:\n"
             "https://zapret-launcher.ru\n"
             "или GitHub:\n"
@@ -126,8 +125,7 @@ def _get_launch_block_message(reason: str) -> tuple[str, str]:
         caption = "Запуск заблокирован"
     else:
         text = (
-            "This build of Zapret Launcher is not an official\n"
-            f"Reason: {reason}\n\n"
+            "This build of Zapret Launcher is not an official\n\n"
             "Please download the official version from:\n"
             "https://zapret-launcher.ru\n"
             "or GitHub:\n"
@@ -1377,7 +1375,7 @@ class ZapretLauncher:
             else:
                 version_text = tr('update_available')
             
-            message = f"{tr('update_available_question')}: {version_text}\n{tr('update_ask_now')}\n\nhttps://zapret-launcher.ru/changelog"
+            message = f"{tr('update_available_question')}: {version_text}\n{tr('update_ask_now')}"
             result = messagebox.askyesno(tr('update_title'), message)
             
             if result:
